@@ -1,0 +1,82 @@
+\section{Related Work}
+
+\subsection{Crew Scheduling as a Routing Problem}
+When not every job can be served, choosing a profitable subset of customers
+and routing several vehicles through it is the team orienteering problem
+(TOP), introduced by Chao, Golden and Wasil~\cite{chao1996} and surveyed with
+its variants, including time windows, by Vansteenwegen et
+al.~\cite{vansteenwegen2011}. Our one-day problem is a TOP with time windows
+in which the ``profit'' of a job is the paid work it brings plus a priority
+that grows with the days it has waited.
+
+The multi-week version is closest to the dynamic multi-period vehicle routing
+problem of Wen, Cordeau, Laporte and Larsen~\cite{wen2010}. They plan
+deliveries for a large Swedish distributor whose orders arrive over time and
+decide each day which orders to serve, weighing travel cost against customer
+waiting time, the same trade-off we face. Their three-phase heuristic, based on
+variable neighborhood search, runs on one thread and models neither traffic
+nor promised dates. Pillac et al.~\cite{pillac2013} review dynamic routing
+more broadly and point out that most dynamic methods re-optimize a rolling
+horizon as new requests arrive, which makes the speed of reoptimization,
+and therefore parallelism, important in practice.
+Periodic routing, where each customer must be visited on one of several
+allowed days, is the closest classical relative of our day-assignment
+decisions; Vidal et al.~\cite{vidal2012} solve it with a hybrid genetic
+search.
+
+\subsection{Time-Dependent Travel Times}
+Malandraki and Daskin~\cite{malandraki1992} formulated vehicle routing with
+time-dependent travel times using step functions, which can let a vehicle
+arrive earlier by leaving later. Ichoua, Gendreau and
+Potvin~\cite{ichoua2003} fixed this by modeling speeds rather than times, so
+travel obeys the first-in-first-out (FIFO) property, and showed that plans
+built on constant travel times are unrealistic. Gendreau, Ghiani and
+Guerriero~\cite{gendreau2015} review the models that followed. We interpolate
+between hourly tables and then repair any entries that would break FIFO, and we
+use the replay of a free-flow plan in traffic (E8) to measure how unrealistic
+constant times are on our network.
+
+\subsection{Local Search Metaheuristics}
+Our one-day solver combines simulated annealing~\cite{kirkpatrick1983} with
+iterated local search~\cite{lourenco2003}: a best-improvement descent over six
+neighborhoods, followed by a perturbation that removes a cluster of nearby
+jobs, random jobs, or a crew's whole day and lets the descent rebuild them, in
+the spirit of ruin and recreate~\cite{schrimpf2000}. The strongest open-source
+vehicle routing solvers today are based on hybrid genetic search
+(HGS)~\cite{vidal2022}; PyVRP~\cite{wouda2024} packages HGS for prize-collecting
+and time-window variants and serves as our quality baseline.
+
+\subsection{Parallel Metaheuristics}
+Crainic~\cite{crainic2019} classifies parallel metaheuristics into low-level
+parallelism, which speeds up one search by evaluating neighborhoods in
+parallel, decomposition of the problem or search space, and multiple
+cooperating searches. Our design uses all three. Taillard~\cite{taillard1993}
+partitioned vehicle routing instances into regions solved by separate
+processors and periodically re-partitioned them, an early form of the
+boundary shifting we use between days. Le Bouthillier and
+Crainic~\cite{lebouthillier2005} ran cooperating searches for the VRP with
+time windows that share good solutions through a common pool and reported
+near-linear speedups; our islands share a best plan through a mutex in the
+same way. Their searches each solve the whole problem, so adding searches does
+not help with a larger problem. Santini, Schneider, Vidal and
+Vigo~\cite{santini2023} compared ways to decompose large routing instances
+inside strong heuristics and found that clustering-based decompositions beat
+solving the whole instance at once. They decompose to improve solution
+quality; we decompose a multi-week plan by days and crews to obtain
+parallelism that grows with the planning window. Schulz~\cite{schulz2013}
+evaluated full neighborhoods of VRP local search on the GPU and found that the
+GPU pays off only when the neighborhood is large enough to hide transfer and
+launch costs, a finding our E6 experiment revisits with traffic-dependent
+scoring.
+
+\subsection{Parallel Performance Analysis}
+Amdahl's law~\cite{amdahl1967} bounds strong-scaling speedup by the serial
+fraction of a program, and Gustafson~\cite{gustafson1988} argued that scaling
+the problem with the processor count (weak scaling) is often the more relevant
+measure, which is what the decomposition is meant to exploit. The roofline
+model~\cite{williams2009} predicts that kernels with low arithmetic intensity
+become limited by memory bandwidth, which motivates our test of move scoring
+as the drive-time tables outgrow the cache. We follow the reporting advice of
+Hoefler and Belli~\cite{hoefler2015}: warm-up runs, repeated measurements,
+medians, and a stated base case (the fastest serial version) for every
+speedup.

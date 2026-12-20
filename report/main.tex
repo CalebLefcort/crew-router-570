@@ -1,0 +1,64 @@
+\documentclass[sigconf,nonacm]{acmart}
+\usepackage{booktabs}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta,fit,backgrounds}
+\usepackage{siunitx}
+\setlength{\emergencystretch}{2em}
+\let\origus\_
+\renewcommand{\_}{\origus\allowbreak}
+
+\settopmatter{printacmref=false}
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{plain}
+
+\begin{document}
+
+\title{Parallel Local Search and Decomposition for Multi-Week Crew Scheduling}
+
+\author{Caleb Lefcort}
+\affiliation{%
+  \institution{University of Washington Tacoma}
+  \city{Tacoma}
+  \state{Washington}
+  \country{USA}}
+
+\begin{abstract}
+Field-service companies such as tree care, landscaping and plumbing firms sell
+jobs every day and must decide which jobs each crew does on each day and in what
+order. Picking and routing the jobs is NP-hard, and a three-week plan for 15
+crews means 225 crew-days planned at once, with drive times that change during
+the day. This paper presents \emph{crew-router}, a parallel scheduler written in
+C++17 with OpenMP, Pthreads and CUDA. It builds hourly drive-time tables on the
+real Seattle road network with OpenMP. It plans a day with an iterated local search
+whose move scoring is an OpenMP map-reduce with a deterministic tie-break, run
+as several Pthread searches that share their best plan. It plans several weeks
+by splitting the plan into pieces that worker threads improve independently
+between barriers, shifting the boundaries each round in the style of a halo
+exchange. On an 8-core laptop the
+hourly tables build 8.5$\times$ faster on 16 threads, move scoring speeds up
+by up to 12.5$\times$, with scaling that grows with problem size and drops
+once the tables outgrow the cache, and the decomposition plans 15 days
+7.2$\times$ faster with identical output, finding plans that a whole-plan
+search cannot match in seven times the time. One 15-thread search plans a day
+best on an idle machine, but a few smaller searches are far more robust to
+background load, and a CUDA scorer is 3.9$\times$
+faster than 15 CPU threads only once the backlog reaches thousands of jobs.
+\end{abstract}
+
+\keywords{crew scheduling, vehicle routing, team orienteering, time-dependent
+travel times, parallel local search, decomposition, OpenMP, Pthreads, CUDA}
+
+\maketitle
+
+\input{sec_intro}
+\input{sec_related}
+\input{sec_design}
+\input{sec_method}
+\input{sec_results}
+\input{sec_conclusion}
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{refs}
+
+\end{document}

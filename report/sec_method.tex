@@ -1,0 +1,81 @@
+\section{Evaluation Methodology}
+
+\subsection{Platform}
+All experiments ran on one laptop with an Intel Core i7-10870H (8 cores, 16
+hardware threads, 2.2~GHz base, \SI{16}{MB} shared L3 cache), \SI{16}{GB} of
+RAM, and an NVIDIA GeForce RTX 3080 Laptop GPU. The software was Ubuntu 22.04
+under WSL2 (Linux kernel 6.18) with GCC 11.4 (\texttt{-O3 -march=native}),
+CUDA 11.5 (compute capability 8.6), and PyVRP 0.11.3. The laptop was plugged
+in, and the reported runs had no other programs active, except for the
+labeled loaded-machine contrasts in E2 and E3. The experiments run one after another from a single
+script (\texttt{scripts/exp/run\_all.sh}), so they never compete for cores.
+
+\subsection{Instances}
+Table~\ref{tab:instances} lists the instances. All use the Seattle network,
+15 crews unless noted, one yard, and the generator settings of
+Section~3.3. The table sizes count one single-precision $(n{+}1)^2$ table per
+time slot.
+
+\begin{table}[h]
+\caption{Test instances (15 crews unless noted).}
+\label{tab:instances}
+\small
+\begin{tabular}{lrrrl}
+\toprule
+Name & Jobs & Days & Table MB & Used in \\
+\midrule
+jobs250   & 250   & 1   & 0.25 / 3.0   & E2, E5, E6 \\
+jobs500   & 500   & 1   & 1.0 / 12.0   & E2 \\
+jobs1000  & 1,000 & 1/15 & 4.0 / 48.1  & E1--E6, E8 \\
+jobs2000  & 2,000 & 1   & 16.0 / 192   & E2, E6 \\
+jobs4000  & 4,000 & 1   & 64.0 / 768   & E2, E6 \\
+days$D$   & $70D$ & $D\in\{2,4,8,16\}$ & -- & E4 weak \\
+\bottomrule
+\end{tabular}
+
+\smallskip
+\footnotesize Table MB: free-flow (1 table) / traffic (12 tables).
+\end{table}
+
+\subsection{Metrics and Protocol}
+Following Hoefler and Belli~\cite{hoefler2015}, every speedup is relative to
+the fastest serial version on this machine. Speedup is $S(p)=T(1)/T(p)$ and
+efficiency is $E(p)=S(p)/p$. For E1 we fit Amdahl's law
+$S(p)=1/(f+(1-f)/p)$ by least squares to estimate the serial fraction $f$. The free-flow table build and the scoring benchmarks start with untimed
+warm-up repetitions; the 12-table build (about a minute serially) is repeated
+twice without one. We report medians over five
+random seeds (E3--E5, E8) or over 3--10 repeated rounds (E1, E2, E6), which
+are interleaved across thread counts so slow drift on the laptop (such as
+thermal throttling) does not favor one configuration. For E1 we also report
+the minimum and maximum.
+
+Solution quality is measured in work-minutes of the objective (lower is
+better), and by the share of crew time spent working, driving and idle. For
+time-limited searches (E3, E5, E8) every configuration gets the same wall-clock
+budget. The decomposition with a fixed number of rounds produces the
+\emph{same plan} for any number of workers, so its strong-scaling runs (E4)
+measure only time. For E4 we also report the fraction of worker time spent
+improving pieces (``busy''); the rest is waiting at the barrier or in the
+serial split-and-merge. Plans from PyVRP are re-scored by our own
+\texttt{evaluate\_plan} on the exact tables, so both solvers are judged by one
+objective.
+
+\subsection{Experiments}
+\begin{description}
+  \item[E1] Build the drive-time tables for jobs1000, with one free-flow table and with twelve
+  hourly tables, on 1--16 threads, with static and dynamic schedules.
+  \item[E2] Time one move-scoring step on 1--16 threads as the number of jobs
+  (250--4,000), crews (5, 15, 45) and tables (1 or 12) grow, including sizes
+  well past the L3 cache.
+  \item[E3] Split 15 of the 16 hardware threads between islands and scoring threads
+  (15$\times$1, 5$\times$3, 3$\times$5, 1$\times$15) and compare plan quality
+  after 60~s on jobs1000 with traffic.
+  \item[E4] Strong scaling of the 15-day decomposition (1--16 workers, 40
+  rounds), weak scaling (2--16 days with one worker per two days), and the
+  whole-plan island search given the same time.
+  \item[E5] Plan quality against PyVRP on one day without traffic, for 250 and
+  1,000 jobs, with 10~s and 60~s limits.
+  \item[E6] GPU plus 15 CPU threads against 15 CPU threads for move scoring.
+  \item[E8] Plan a day ignoring traffic and drive it in traffic, and sweep
+  the waiting-job priority $\lambda$.
+\end{description}

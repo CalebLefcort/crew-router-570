@@ -1,0 +1,222 @@
+\section{System Design and Implementation}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\small,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=1.05cm, text width=2.55cm, fill=#1},
+  box/.default=white,
+  arr/.style={-{Latex[length=2mm]}, thick},
+  lab/.style={font=\scriptsize\itshape, align=center, text=black!70}]
+  \node[box=gray!12] (osm) {OpenStreetMap\\ road network\\ \scriptsize 51,597 nodes};
+  \node[box=gray!12, right=0.55cm of osm] (gen) {Instance generator\\ \scriptsize yard, jobs, lengths,\\ \scriptsize days waited};
+  \node[box=blue!10, right=0.55cm of gen] (mat) {Drive-time tables\\ \scriptsize 12 hourly tables,\\ \scriptsize FIFO repair};
+  \node[box=green!12, right=0.55cm of mat] (day) {One-day solver\\ \scriptsize ILS + annealing,\\ \scriptsize islands};
+  \node[box=orange!15, right=0.55cm of day] (multi) {Multi-week\\ decomposition\\ \scriptsize pieces + barrier};
+  \node[box=gray!12, below=0.75cm of multi] (roll) {Local repair\\ \scriptsize re-optimize only\\ \scriptsize affected crew-days};
+  \node[box=gray!12, below=0.75cm of day] (out) {Plans, maps,\\ stats CSV};
+  \node[box=red!10, below=0.75cm of mat] (gpu) {CUDA move scoring\\ \scriptsize (optional)};
+  \draw[arr] (osm) -- (gen);
+  \draw[arr] (gen) -- (mat);
+  \draw[arr] (mat) -- (day);
+  \draw[arr] (day) -- (multi);
+  \draw[arr] (multi) -- (roll);
+  \draw[arr] (roll) -- (out);
+  \draw[arr] (day) -- (out);
+  \draw[arr, dashed] (gpu) -- (day);
+  \node[lab, above=0.05cm of mat] {OpenMP: one Dijkstra\\ per (hour, point)};
+  \node[lab, above=0.05cm of day] {OpenMP map-reduce over moves;\\ Pthread islands share best};
+  \node[lab, above=0.05cm of multi] {Pthread workers,\\ shifting boundaries};
+\end{tikzpicture}
+\caption{Architecture of crew-router. Gray stages are serial support code;
+colored stages are parallel. Every stage is a separate command-line tool that
+reads and writes files, so experiments can reuse the expensive tables.}
+\label{fig:arch}
+\end{figure*}
+
+crew-router is about 5,200 lines of C++17, CUDA and Python, built with CMake
+and tested with CTest (four test programs, covering the drive-time tables,
+the solver, the GPU scorer and local repair). Figure~\ref{fig:arch} shows its
+stages. Each stage is a command-line tool (\texttt{make\_instance},
+\texttt{build\_matrix}, \texttt{solve},
+\texttt{reschedule}, \texttt{evaluate\_plan} and two micro-benchmarks), so
+an experiment builds the drive-time tables once and reuses them. The code is
+at \url{https://github.com/CalebLefcort/crew-router-570}.
+
+\subsection{Problem Model and Objective}
+An instance has one yard (point 0), $n$ jobs (points $1..n$) and 15 crews. A
+crew leaves the yard at 8:00 and must be back by 17:00. Each job has a length
+on site and the number of days since it was sold. A plan covers $D$ workdays
+(day 0 is tomorrow) and is a set of routes, one per crew-day. The cost, in
+\emph{work-minutes}, is
+\begin{align*}
+  C = {}& w_d \cdot \mathrm{drive} + \sum_{j\ \mathrm{done\ on}\ d} \lambda d
+      + \sum_{j\ \mathrm{left\ out}} \big(\ell_j + \lambda (a_j + D)\big) \\
+    &+ P_{\mathrm{promise}} + P_{\mathrm{must}},
+\end{align*}
+where $\ell_j$ is the job's length, $a_j$ the days it has already waited,
+$\lambda=2$ work-minutes of priority per day waited, and $w_d=0.1$ the cost of
+a drive minute (fuel and wear). Leaving a job out costs the work it would have
+paid, so minimizing $C$ maximizes paid work. Moving a job off its promised day
+costs $P_{\mathrm{promise}}=60$ work-minutes, and a job may wait at most 30
+days in total, which is enforced with a penalty far larger than any day of work.
+The shift end is a hard constraint. 
+
+\subsection{Road Network and Instances}
+A Python script downloads the drivable road network of the Seattle metro area
+from OpenStreetMap with OSMnx~\cite{boeing2017}, keeps the largest strongly
+connected component (51,597 nodes, 126,423 directed edges) and stores free-flow
+drive times from posted speed limits, or typical speeds for the road class. The
+instance generator places the yard in SODO (south of downtown Seattle) and the
+jobs on distinct random road nodes, so jobs are denser where streets are. Job
+lengths are uniform over 30--150 minutes in 15-minute steps (90 minutes on
+average, so a crew fits 4--5 jobs a day), and days waited are uniform over
+0--30. No real company data is used.
+
+\subsection{Drive-Time Tables}
+Each row of a table is one Dijkstra~\cite{dijkstra1959} search from one point
+that stops once every point has been reached and resets only the nodes it
+touched. For traffic, each road class (motorway to local street) is slowed by
+an hourly factor for the twelve hours 7:00--18:00, giving twelve tables. The
+factors are \emph{assumed} placeholder values, with peaks of 0.45 of free-flow speed on
+freeways at 16:00--18:00. A WSDOT freeway travel-time collector and a calibration
+script are implemented but are still waiting for an access code. A trip's time is
+interpolated linearly between hourly midpoints. Interpolation can break FIFO
+when a trip becomes more than one hour shorter between slots, so after the
+build an \texttt{enforce\_fifo} pass raises such entries to ``wait, then
+drive''.
+
+The $12(n+1)$ searches are independent and write disjoint rows, so the
+OpenMP version is a \texttt{parallel for} over (slot, point) pairs with
+per-thread search buffers. It needs no locks, and its output is bit-for-bit
+identical to the serial build. We compare static and dynamic schedules
+because searches from points near the edge of the network take longer.
+
+\subsection{One-Day Solver}
+The solver starts from an empty plan and runs an iterated local
+search~\cite{lourenco2003}. Each \emph{step} scores every feasible move in six
+neighborhoods: insert a waiting job, exchange a waiting job with a scheduled
+one, remove a job, relocate a job, swap two jobs, and 2-opt within a route.
+It then applies the single best move, repeating until no move improves the
+cost. Then a perturbation removes a cluster of nearby jobs, a few random
+jobs, or one crew's whole day, and the descent rebuilds them. Simulated
+annealing~\cite{kirkpatrick1983} decides whether to keep the result: a plan
+worse by $\Delta$ work-minutes is kept with probability $e^{-\Delta/T}$, with
+$T$ falling from 30 to 0.3 over the run, and after 1,000 iterations without a
+new best the search returns to its best plan.
+
+\textbf{Move scoring as map-reduce.} Scoring all moves dominates the run time.
+For an insertion, scoring has to check that the route still ends by 17:00. With
+traffic, it re-drives the rest of the route from the insertion point, because
+departing later changes every later drive time. The candidate moves are
+divided among an OpenMP team (the map). Each thread keeps its best move, and
+the thread winners are combined (the reduce). To make the parallel and serial
+versions take \emph{exactly} the same search path, ties in cost are broken by
+the move's fields (type, route, position) rather than by which thread found it.
+Extra threads therefore only make each step faster, which keeps the timing
+comparisons fair, and a test checks that 1 and 16 threads produce the same plan.
+Short parallel steps run back to back thousands of times, so idle OpenMP threads
+spin rather than sleep (\texttt{OMP\_WAIT\_POLICY=active}). On this machine
+that cut a 16-thread step on the 1,000-job traffic instance from 0.67 to
+0.29~ms.
+
+\textbf{Cooperating islands.} On top of the OpenMP level, Pthreads run several
+independent searches (``islands''), each with its own random stream and its
+own OpenMP team. Every 50 iterations an island compares its best plan with a
+shared best plan protected by a mutex, publishing its own if it is better and
+adopting the shared one if that is better than its own best, following Le Bouthillier and
+Crainic~\cite{lebouthillier2005}. A run is described as
+\emph{islands}$\times$\emph{threads}. For example, 4$\times$4 means four
+searches with four scoring threads each.
+
+\subsection{Multi-Week Decomposition}
+A $D$-day plan has $15D$ routes, and one search over all of them scales badly:
+each step scores every waiting job against every route of every day. The
+decomposition splits the crew-days into \emph{pieces}, two days by default and
+optionally also split by groups of crews. Each piece holds its routes and the
+waiting jobs that could go there, and every other job is out of scope.
+Figure~\ref{fig:decomp} shows one round:
+\begin{enumerate}
+  \item The main thread splits the current plan into pieces and estimates each
+  piece's work (in-scope jobs $\times$ possible positions).
+  \item Worker Pthreads take pieces from an atomic counter, largest first
+  (longest-processing-time order), and run a fixed number of
+  perturb-and-descend iterations on each piece. The iteration budget is scaled
+  by the piece's size, so that pieces take about equally long. Pieces share
+  nothing, so there are no locks in the parallel phase.
+  \item A \texttt{pthread\_barrier} ends the round. The main thread merges the
+  pieces back into the full plan.
+  \item The next round moves the day boundaries by half a piece (one day
+  for two-day pieces), alternating every round, and moves the crew-group
+  boundaries every other round. Jobs can then cross between neighboring days
+  and crew groups that were in different pieces before. This plays the role of a halo exchange in a stencil
+  code.
+\end{enumerate}
+Each piece draws from its own random stream seeded by (seed, round, piece),
+so with a fixed number of rounds the plan is identical for any number of
+workers. Strong scaling therefore measures time for the same answer. We
+record the serial split-and-merge time, the wall time between barriers, and
+the time workers spend busy, so barrier waiting can be measured directly.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\scriptsize, day/.style={draw, minimum width=0.42cm, minimum height=0.42cm, inner sep=0}]
+  \foreach \d in {1,...,8} { \node[day] at (0.5*\d, 0) {\d}; \node[day] at (0.5*\d, -1.15) {\d}; }
+  \node[anchor=east] at (0.15,0) {round $r$};
+  \node[anchor=east] at (0.15,-1.15) {round $r{+}1$};
+  \foreach \s/\c in {1/blue,3/green,5/orange,7/red}
+    \draw[thick, \c!70!black, rounded corners=2pt] (0.5*\s-0.27,-0.27) rectangle (0.5*\s+0.77,0.27);
+  \draw[thick, gray, rounded corners=2pt] (0.5*1-0.27,-1.42) rectangle (0.5*1+0.27,-0.88);
+  \foreach \s/\c in {2/blue,4/green,6/orange}
+    \draw[thick, \c!70!black, rounded corners=2pt] (0.5*\s-0.27,-1.42) rectangle (0.5*\s+0.77,-0.88);
+  \draw[thick, gray, rounded corners=2pt] (0.5*8-0.27,-1.42) rectangle (0.5*8+0.27,-0.88);
+  \draw[dashed, thick] (0.1,-0.57) -- (4.4,-0.57);
+  \node[anchor=west] at (4.45,-0.57) {barrier, merge, shift};
+  \node[anchor=west, align=left] at (4.45,0) {4 pieces, 4 workers,\\ no shared writes};
+\end{tikzpicture}
+\caption{Decomposition of an 8-day plan into 2-day pieces. After each barrier
+the boundaries shift by one day, so jobs can move between days that sat in
+different pieces in the previous round.}
+\label{fig:decomp}
+\end{figure}
+
+\subsection{GPU Move Scoring}
+The optional CUDA scorer assigns one GPU thread to each (waiting job, route)
+pair. Each thread scores every insertion and exchange position of that pair
+and each block reduces to its best move in shared memory. The drive-time tables
+are copied to the GPU once, and each step uploads only the routes. Meanwhile
+the CPU's OpenMP threads score the other four move types, and the two
+winners are combined with the same tie-break. Both sides use the same
+double-precision formulas with fused multiply-add disabled, so the GPU and CPU
+pick identical moves.
+
+\subsection{Summary of the Parallel Design}
+Table~\ref{tab:parallel} summarizes the four levels of parallelism. They nest:
+a run can use islands of OpenMP-scored searches, or decomposition workers, and
+either can offload scoring to the GPU. Two principles run through all of them.
+First, parallel phases never write shared data: table rows, thread-local best
+moves and plan pieces are private until a reduction, a mutex-protected
+exchange or a barrier merges them. Second, wherever possible the parallel
+version computes exactly what the serial version computes, so speedups
+compare equal work and correctness can be tested by comparing outputs.
+
+\begin{table*}[t]
+\caption{Levels of parallelism in crew-router.}
+\label{tab:parallel}
+\footnotesize
+\begin{tabular}{lllll}
+\toprule
+Level & API & Unit of work & Synchronization & Same result as serial? \\
+\midrule
+Drive-time tables & OpenMP \texttt{parallel for} & one Dijkstra search (table row) & none (disjoint rows) & yes, bit-for-bit \\
+Move scoring & OpenMP map-reduce & candidate moves of one step & reduction, fixed tie-break & yes, same search path \\
+Island search & Pthreads & one whole search & mutex on shared best plan & no (cooperative) \\
+Decomposition & Pthreads, atomic counter & one plan piece per round & \texttt{pthread\_barrier} per round & yes, for fixed rounds \\
+GPU scoring & CUDA + OpenMP & one (job, route) pair & block reduction, CPU merge & yes, same moves \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Because the plan pieces are independent, the same mechanism also gives fast
+local repair, which the proposal called for: after a cancellation or a new
+sale, only the crew-days involved are re-optimized instead of the whole plan.

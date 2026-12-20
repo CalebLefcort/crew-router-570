@@ -1,0 +1,80 @@
+\section{Discussion}
+
+\textbf{Which parallelism paid off.} The four levels behave very differently.
+The table build is embarrassingly parallel and reached 8.5$\times$ on 16
+threads, limited by hyper-threading rather than by serial work. Move scoring
+alone reached 10--12$\times$ on 15 threads, but only for steps of a millisecond or
+more. Each search is a long chain of dependent steps, so this
+fine-grained parallelism cannot speed up the search beyond what its step size
+allows. On an idle machine that is still enough: one 15-thread search
+completes as many iterations as fifteen 1-thread searches and finds the best
+one-day plans (E3). It is also fragile, because under background load its
+spinning team stalls and it falls to last. Cooperating islands are nearly as
+good and more robust, but they do not help with larger problems (E4). The decomposition is what makes the
+multi-week problem tractable. It turns one search over 225 crew-days into many
+cheap, independent searches over pieces, so the parallelism is coarse and
+each iteration costs less. It achieved 7.2$\times$ for identical
+output and found plans that the whole-plan search could not match in seven
+times the time.
+
+\textbf{Where the time goes.} In the decomposition, barrier waiting caused by
+unequal pieces is the main loss (70\% busy at 16 workers). In every level that
+reads the drive-time tables, memory is the other limit: the cost per candidate
+doubles once the tables leave the L3 cache (E2), and weak scaling falls
+to 0.58 when the 16-day tables reach 60~MB (E4). Both point to the same
+improvement: pieces that work on compact, piece-local copies of the rows they
+need.
+
+\textbf{Determinism as a design tool.} Breaking ties by move fields rather
+than by thread, and seeding each piece's random stream by (seed, round,
+piece), made the parallel versions produce the same output as the serial ones.
+This was valuable twice. It made the speedups compare identical work, and it
+turned correctness testing into a simple comparison of outputs.
+
+\subsection{Limitations}
+\begin{itemize}
+  \item \textbf{Assumed traffic.} The hourly slowdown factors are placeholders,
+  not measurements. The WSDOT collector and calibration code exist but did not
+  receive data in time. The scaling results do not depend on the values, but E8's
+  lateness numbers do.
+  \item \textbf{One machine.} All results come from one 8-core laptop under
+  WSL2, so we could not test scaling beyond 16 hardware threads or on separate
+  memory nodes. Every experiment was run, or rerun, on the idle laptop. The
+  only results from a loaded machine are the contrasts in
+  Figure~\ref{fig:e2edge} and E3, and they are labeled as such.
+  \item \textbf{Must-do deadlines.} In one of five seeds the decomposition
+  finished one job after its must-do deadline (E4, both strong and weak). The
+  penalty is enforced as a large cost, not as a hard constraint, and a
+  piece-local search can miss a cross-piece fix.
+  \item \textbf{Synthetic jobs.} Job locations, lengths and waiting times are
+  random. Real backlogs cluster in time and space, which would change the
+  piece sizes and the load balance.
+\end{itemize}
+
+\section{Conclusion}
+This project built crew-router, a parallel scheduler that plans which jobs
+each of 15 crews does over several weeks on the real Seattle road network with
+time-of-day traffic, and evaluated four levels of parallelism on an 8-core
+laptop. OpenMP built the hourly drive-time tables 8.5$\times$ faster. A
+deterministic OpenMP map-reduce scored moves up to 12.5$\times$ faster, with
+scaling that grows with problem size and traffic and with a measurable drop
+once the tables leave the cache. On a dedicated machine one 15-thread search
+gave the best one-day plans, and a few smaller cooperating searches were
+nearly as good and far more robust to other load. The barrier-synchronized decomposition, the
+main idea of the proposal, scaled a 15-day plan 7.2$\times$ with identical
+output. It met nearly every deadline, while the whole-plan search, given seven
+times as long, missed 17. On one-day problems the parallel solver beat
+PyVRP at 250 jobs and found good plans at 1,000 jobs, where PyVRP found no
+feasible one. A CUDA scorer paid off only for thousands of jobs, reaching
+3.9$\times$ over 15 CPU threads at 4,000 jobs with traffic.
+
+Future work follows from the limits measured here. Piece-local drive-time
+tables would remove the memory wall in weak scaling, and finer or adaptive
+pieces would reduce barrier waiting. Calibrated WSDOT traffic factors would
+make the plans realistic. Distributing the pieces with MPI would test whether
+the decomposition keeps scaling beyond one machine.
+
+\begin{acks}
+Claude (Anthropic) assisted with the implementation of the project, the
+generation of figures, and edits to the report.
+\end{acks}

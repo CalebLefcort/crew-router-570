@@ -1,0 +1,330 @@
+\section{Experimental Results}
+
+Figure~\ref{fig:map} shows what the solver produces: one day of a plan for
+the 1,000-job instance with traffic, with 105 jobs on 15 routes that follow the
+fastest roads. The rest of this section asks how fast such plans can be made
+and how each level of parallelism contributes.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=0.85\columnwidth]{figs/route_map.png}
+  \caption{One planned day for 15 crews (1,000-job backlog, hourly traffic,
+  5$\times$3 threads, 30~s). Each color is one crew's route from the yard,
+  drawn along the fastest roads; the gray basemap is the project's
+  OpenStreetMap network.}
+  \label{fig:map}
+\end{figure}
+
+\subsection{E1: Drive-Time Tables}
+
+\begin{table}[t]
+\caption{E1: building the drive-time tables for 1,001 points (median of 5
+repetitions for one table, 2 for twelve; dynamic schedule).}
+\label{tab:e1}
+\small
+\begin{tabular}{rrrrr}
+\toprule
+& \multicolumn{2}{c}{1 free-flow table} & \multicolumn{2}{c}{12 hourly tables} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Threads & Time (s) & Speedup & Time (s) & Speedup \\
+\midrule
+serial & 4.61 & 1.00 & 51.96 & 1.00 \\
+2  & 2.41 & 1.91 & 27.98 & 1.86 \\
+4  & 1.35 & 3.43 & 15.31 & 3.39 \\
+8  & 0.78 & 5.95 & 8.55  & 6.08 \\
+16 & 0.49 & 9.49 & 6.14  & 8.46 \\
+\midrule
+Amdahl $f$ (1--16) & \multicolumn{2}{c}{0.046} & \multicolumn{2}{c}{0.057} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figs/e1_tables.png}
+  \caption{E1: speedup of the drive-time table build over the serial version
+  (dynamic schedule). Scaling is nearly linear up to 4 threads and flattens past
+  the 8 physical cores.}
+  \label{fig:e1}
+\end{figure}
+
+Table~\ref{tab:e1} and Figure~\ref{fig:e1} show the table build. With twelve
+hourly tables the serial build takes 52~s. That is 12,012 independent Dijkstra
+searches, and on 16 threads it drops to 6.1~s, a speedup of 8.5. Speedup is
+close to linear up to 4 threads (3.4) and still 6.1 on the 8 physical cores. The
+second 8 hardware threads add only another 1.4$\times$, because two
+hyper-threads share one core's execution units and caches. Fitting Amdahl's law to 1--16 threads gives a serial fraction of
+$f=0.057$; on the physical cores alone, $S(8)=6.08$ implies $f\approx0.045$.
+The difference is the hyper-threading penalty, which Amdahl's law does not model.
+The serial part is small, such as allocating the tables and the FIFO repair
+pass. The static and dynamic schedules perform almost the same (10.0$\times$ and
+9.5$\times$ for the free-flow table on 16 threads), so the per-row cost varies
+less than expected. One anomaly: the dynamic schedule on one thread took
+6.1~s, against 4.6~s for serial. That run follows the 16-thread runs in the
+benchmark's fixed order, and measured on its own it takes 4.54~s, against
+4.48~s for serial, so it is a measurement artifact and not overhead of the
+dynamic schedule.
+
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/e2_scoring_jobs.png}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/e2_memory_wall.png}
+  \end{minipage}
+  \caption{E2: left, speedup of one move-scoring step on 15 threads over 1
+  thread as the backlog grows (15 crews); right, single-thread time per
+  candidate move against the size of the drive-time tables. Larger steps
+  parallelize better, and the cost per candidate rises once the tables a step
+  touches no longer fit in the 16~MB L3 cache.}
+  \label{fig:e2}
+\end{figure*}
+
+\subsection{E2: Scaling of Move Scoring}
+
+
+Move scoring is the inner loop of every search, so its scaling sets the
+ceiling for the solver. Figure~\ref{fig:e2} (left) shows that the speedup of one
+step on 15 threads grows with the number of jobs. With traffic it goes from
+8.5$\times$ at 250 jobs to 10.0$\times$ at 1,000 and 12.3$\times$ at 4,000. A step on
+250 jobs takes only 0.65~ms serially, so starting the threads, reducing their
+results and the load imbalance among them are a large share of it. At 4,000
+jobs a step takes 25~ms and these costs are amortized. Traffic helps for the
+same reason: every candidate re-drives the rest of its route through the
+hourly tables, which multiplies the work per candidate by about three and so
+raises the share of parallel work. The number of crews has the same effect. At
+1,000 jobs with traffic, speedup is 9.3$\times$ with 5 crews, 10.0$\times$ with 15
+and 11.3$\times$ with 45.
+
+Figure~\ref{fig:e2} (right) tests the roofline prediction. With one free-flow
+table, the cost per candidate stays at 11--13~ns while the table fits in the L3
+cache (up to 16~MB, 2,000 jobs). It doubles to 27~ns at 64~MB (4,000 jobs), when
+the scoring loop starts waiting on DRAM. With traffic the twelve tables total
+far more than the cache (48~MB already at 1,000 jobs), but the cost per
+candidate stays nearly flat (33--39~ns) up to 48~MB and rises only from 192~MB on. A route that is
+re-driven touches only the one or two hourly tables around its departure
+times, so the working set is a fraction of the total, as roofline reasoning
+predicts. The memory-bound regime also explains the largest speedups.
+At 4,000 jobs the free-flow step reaches 12.5$\times$ on 15 threads, against 8.1$\times$ at 2,000, most likely because
+hyper-threads overlap each other's cache misses and 8 cores bring 8 private
+L2 caches. The single-thread baseline is latency-bound and gets neither benefit.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figs/e2_full_subscription.png}
+  \caption{E2: time of one scoring step (1,000 jobs, traffic) on 8--16
+  threads, ten separate runs per thread count, on the idle machine and while
+  other programs were running. With threads spin-waiting on every hardware
+  thread, competing processes cause stalls of up to 35$\times$ the idle time.}
+  \label{fig:e2edge}
+\end{figure}
+
+Figure~\ref{fig:e2edge} shows a practical side effect of the spin-waiting
+OpenMP threads (\texttt{OMP\_WAIT\_POLICY=active}). On the idle machine 16
+threads are the fastest (0.37~ms per step), and all ten runs at every thread
+count fall within a narrow band. During our first run, other programs were
+active on the laptop. Then steps at 15 and 16 threads took 1.1--5.1~ms and
+0.5--12.8~ms, up to 35$\times$ the idle time, while 8--14 threads slowed by only
+10--20\%. When a spinning
+team occupies every hardware thread, the operating system has to preempt a team
+member to run anything else, and the whole team then waits at the next
+barrier for the one descheduled thread. Leaving one hardware thread free costs
+4\% on an idle machine (0.38 vs.\ 0.37~ms) and removes the risk. For this
+reason the solver experiments use 15 threads.
+
+\subsection{E3: Islands versus Scoring Threads}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figs/e3_allocation.png}
+  \caption{E3: plan cost after 60~s on 1,000 jobs with traffic for four ways
+  of splitting 15 threads into searches $\times$ scoring threads, relative to
+  the best split for each seed (idle machine; mean over 5 seeds; bars show
+  the range).}
+  \label{fig:e3}
+\end{figure}
+
+Given 15 hardware threads and 60 seconds, is it better to run one search with
+fast steps or many searches with slow steps? On the idle machine
+(Figure~\ref{fig:e3}) all four splits complete about the same total number of
+iterations (10,300--11,300), because at 1,000 jobs with traffic a 15-thread
+step is about 10$\times$ faster than a 1-thread step (E2). The difference is
+how the iterations are spent. One 15-thread search runs all 10,307 as a
+single deep chain and gave the best plan in three of five seeds (mean 46
+work-minutes behind each seed's best). Three 5-thread searches won the other
+two (mean 113), and five 3-thread searches were close behind (134). Fifteen
+single-thread searches, about 740 iterations each, were worst in four of five
+seeds (288). The differences are small, at most 0.3\% of the cost, but
+consistent: on this problem a deeper search beats more independent ones.
+
+The ranking reverses under load. In our first run, with other programs active
+on the laptop, the 15-thread search completed only 990--1,570 iterations
+instead of about 10,300 and was worst in every seed, while five 3-thread
+searches were best. This is the stall of Figure~\ref{fig:e2edge}: a team that
+spin-waits on 15 of 16 hardware threads loses whole steps whenever one of its
+threads is preempted. One wide search is therefore best on a dedicated
+machine, and a few smaller cooperating searches are nearly as good and much
+more robust to interference.
+
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/e4_strong.png}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/e4_weak.png}
+  \end{minipage}
+  \caption{E4: left, strong scaling of the 15-day decomposition (1,000 jobs,
+  traffic, 40 rounds; the plan is identical for every worker count) with the
+  share of worker time spent improving pieces; right, weak scaling with two
+  planning days and 140 jobs per worker.}
+  \label{fig:e4}
+\end{figure*}
+
+\subsection{E4: Multi-Week Decomposition}
+
+
+\begin{table}[t]
+\caption{E4: decomposition timing (median of 5 seeds). Busy = share of
+worker time spent improving pieces; the rest is waiting at the barrier or
+in the serial split and merge.}
+\label{tab:e4}
+\small
+\begin{tabular}{rrrr|rrrr}
+\toprule
+\multicolumn{4}{c|}{Strong (15 days, 1,000 jobs)} & \multicolumn{4}{c}{Weak (2 days per worker)} \\
+W & Time (s) & $S$ & Busy & Days & W & Time (s) & $E$ \\
+\midrule
+1  & 30.70 & 1.00 & 100\% & 2  & 1 & 6.54  & 1.00 \\
+2  & 16.71 & 1.84 & 98\%  & 4  & 2 & 7.89  & 0.83 \\
+4  & 9.50  & 3.23 & 94\%  & 8  & 4 & 8.56  & 0.76 \\
+8  & 5.79  & 5.30 & 84\%  & 16 & 8 & 11.34 & 0.58 \\
+15 & 4.27  & 7.19 & 73\%  &    &   &       &      \\
+16 & 4.24  & 7.24 & 70\%  &    &   &       &      \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Strong scaling.} Figure~\ref{fig:e4} (left) and Table~\ref{tab:e4} show
+the 15-day plan with a fixed 40 rounds. One worker takes 30.7~s and 16 workers
+4.2~s, a speedup of 7.2. For each seed, the final plan is the same for every
+worker count, so this is speedup for identical output. Busy time explains most
+of the gap from linear: it falls from 100\% to 84\% at 8 workers and 70\% at
+16. With 2-day pieces split into 8-crew groups a round has about 16 pieces of unequal
+size, and even with largest-first scheduling and size-scaled budgets, the last
+piece of a round sets the time at which everyone passes the barrier. The
+Amdahl fit gives $f=0.079$, which is the serial merge and re-split between
+rounds plus this barrier imbalance.
+
+\textbf{Decomposition against islands.} The decomposition is not only faster,
+it is also the only method that reaches a usable plan in this time. Given the 16-worker
+time (4.2~s), the whole-plan island search (8$\times$2 threads) scheduled
+only about 280 of the 1,000 jobs. Each of its steps scores every waiting job
+against all 225 crew-days, so it is still building the plan when time runs out.
+Given the 1-worker time (30.7~s), it scheduled all 1,000 jobs but left 17--18
+jobs past their must-do deadline in every seed. The decomposed plans
+(12,800--13,000 work-minutes) had no such violation in four of five seeds and
+one in the fifth. The decomposition wins because each piece searches a much
+smaller neighborhood, two days instead of fifteen, so every iteration is
+cheaper, and the pieces then run in parallel.
+
+\textbf{Weak scaling.} Figure~\ref{fig:e4} (right) doubles the planning days
+and the workers together, with 70 jobs per day. Efficiency is 0.83 at 4 days,
+0.76 at 8 days and 0.58 at 16 days. Two effects add up. First, busy time falls
+from 100\% to 79\%: the barrier and the serial merge cost more as the plan grows.
+Second, the drive-time tables grow with the square of the number of points
+(1~MB at 2 days, 15~MB at 8 days, 60~MB at 16 days), so at 16 days they
+outgrow the L3 cache, which is the same memory effect as in E2. This is
+the main limit to the claim that decomposition gives parallelism that grows with
+the planning window: the parallel work does grow, but every piece reads the
+same quadratically growing tables. Restricting each piece to the rows of its
+own jobs would remove that cost and is the natural next step.
+
+\subsection{E5: Plan Quality against PyVRP}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figs/e5_pyvrp.png}
+  \caption{E5: cost of our plans minus PyVRP's plan at the same time limit
+  (mean over 5 seeds; one day, no traffic; negative = ours better). At 1,000
+  jobs PyVRP returned no feasible plan in any run.}
+  \label{fig:e5}
+\end{figure}
+
+Speedups only matter if the parallel solver produces good plans.
+Figure~\ref{fig:e5} compares it with PyVRP~\cite{wouda2024} on one day without
+traffic, where PyVRP's model applies. Every job is optional, with a prize
+equal to our cost of leaving it out, and all plans are re-scored by our
+evaluator. With 250 jobs the 15-thread version is better than PyVRP at both
+time limits: a median of 19,120 against 19,330 work-minutes after 10~s (1.1\%
+lower) and 18,965 against 19,242 after 60~s (1.4\% lower). The 1-thread
+version is on par with PyVRP after 10~s (0.2\% higher) and better after
+60~s (19,050), so parallel scoring is what puts our solver clearly ahead. With
+1,000 jobs PyVRP completed only 3--4 iterations of its genetic search in 10~s
+and 20--29 in 60~s, and never returned a feasible plan in 10 of 10 runs, while
+our 15-thread solver scheduled a median of 106 (10~s) and 115 (60~s) jobs. PyVRP is a strong general solver, but each of its
+iterations runs a full local search on a new offspring solution over all
+1,000 clients. Our best-move search with parallel scoring
+gets a feasible, improving plan from the first second.
+
+\subsection{E6: GPU Move Scoring}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figs/e6_gpu.png}
+  \caption{E6: one scoring step with GPU offload plus 15 CPU threads,
+  relative to 15 CPU threads alone (median of 3 rounds).}
+  \label{fig:e6}
+\end{figure}
+
+\begin{figure*}[t]
+  \centering
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/e8_traffic.png}
+  \end{minipage}\hfill
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \includegraphics[width=\linewidth]{figs/e8_lambda.png}
+  \end{minipage}
+  \caption{E8: left, driving hours of a 1,000-job day planned without and with
+  traffic, as planned and when driven in traffic (median of 5 seeds); right,
+  the effect of the priority per day waited, $\lambda$, on crew time and on how
+  long the scheduled jobs had waited.}
+  \label{fig:e8}
+\end{figure*}
+
+Figure~\ref{fig:e6} compares GPU offload with the 15-thread CPU scorer. The
+GPU step costs between 0.27 and 0.56~ms at every size, because kernel launch,
+uploading the routes and copying results back set a floor, while the CPU step
+grows with the problem. At 250 jobs the GPU is 4--8$\times$ slower than the CPU.
+With traffic it breaks even between 1,000 and 2,000 jobs and is 3.9$\times$ faster at
+4,000 jobs (0.56 vs.\ 2.19~ms); GPU plus 15 CPU threads is then 49$\times$ faster than one CPU thread. Traffic favors the GPU because each candidate does more arithmetic per
+table entry read, which raises the arithmetic intensity and moves the kernel
+toward the compute-bound side of the roofline, as the proposal predicted. This
+matches Schulz's~\cite{schulz2013} finding that GPU local search pays only for
+large neighborhoods. For the 1,000-job instances used elsewhere in this
+paper, the CPU remains the better choice.
+
+\subsection{E8: The Cost and Value of Traffic}
+
+
+Traffic multiplies the work of both the table build (twelve tables) and
+move scoring (re-driving each route), so it must earn its cost.
+Figure~\ref{fig:e8} (left) plans the 1,000-job day with free-flow tables and
+then drives the plan through the hourly tables. The free-flow plan expects
+13.0 crew-hours of driving but needs 18.4. In the median over 5 seeds,
+\emph{all 15 crews} return late, the worst by 41 minutes, so the plan cannot be
+carried out as written. The plan made with traffic schedules about 8\% fewer
+jobs (102 vs.\ 111) but is feasible as planned. Figure~\ref{fig:e8} (right) varies
+the priority $\lambda$. With $\lambda=0$ the solver maximizes paid work alone (91\%
+of crew time working, 8\% driving) by picking long jobs near each other. Any
+positive $\lambda$ makes it serve jobs that have waited longer (27 instead
+of 22 days on average), and driving rises to 14\% at $\lambda=8$. Unlike the
+other experiments, this one does not measure parallel performance. It shows the
+trade-off the faster search lets a dispatcher set.

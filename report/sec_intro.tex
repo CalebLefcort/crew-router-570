@@ -1,0 +1,56 @@
+\section{Introduction}
+
+Companies that send crews to customers' homes, such as tree care, landscaping
+and plumbing firms, sell new jobs every day. Someone has to decide which jobs
+each crew does on each day and in what order. In the setting studied here,
+crews leave a yard at 8:00 and must be back by 17:00, and jobs take from 30
+minutes to 2.5 hours. Every job is priced the same per minute of work, so the
+real goal is to keep crews working, since every minute spent driving or idle
+earns nothing. Jobs that have waited longer since they were sold should go
+first, customers are given a promised date about a week out, and drive times
+change during the day because of traffic. Many small companies still plan this
+by hand.
+
+The planner also has to be fast. When a job runs long or a crew calls in sick,
+the day must be re-planned within seconds, and when a job is sold the customer
+expects a date right away. Three properties make this hard.
+\begin{itemize}
+  \item \textbf{Combinatorics.} Choosing which jobs to serve and routing them
+  is a team orienteering problem with time
+  windows~\cite{chao1996,vansteenwegen2011}, which is NP-hard. A three-week
+  plan for 15 crews has 225 crew-days, and every step of a local search must
+  score every waiting job in every position of every route.
+  \item \textbf{Traffic.} With time-dependent drive times, changing one stop
+  shifts the departure time of every later stop, so each candidate move has to
+  re-drive the rest of the route instead of adding and subtracting a few
+  table entries.
+  \item \textbf{Memory.} For 1,000 jobs, twelve hourly drive-time tables of
+  single-precision seconds take \SI{48}{MB}, three times the \SI{16}{MB} last-level
+  cache of the test machine.
+\end{itemize}
+The usual ways of parallelizing such a search do not scale with the problem.
+More threads inside one search only shorten each step, and more independent
+searches mostly repeat each other's work. This project asks whether
+\emph{decomposing} a multi-week plan into pieces gives parallelism that grows
+with the length of the planning window, and how the different levels of
+parallelism compare on one 8-core laptop.
+
+\subsection{Contributions}
+\begin{enumerate}
+  \item An open implementation, \emph{crew-router}, of a multi-week crew
+  scheduler on the real Seattle road network: OpenMP-parallel hourly drive-time
+  tables that preserve first-in-first-out order, a one-day iterated local search
+  with deterministic OpenMP move scoring and cooperating Pthread searches, a
+  barrier-synchronized decomposition for multi-week plans, and an optional CUDA
+  move scorer.
+  \item A parallel performance evaluation: speedup of the table build and
+  its Amdahl fit, scaling of move scoring with problem size, crews and traffic
+  up to and past the cache size, the best split of 15 hardware threads between
+  searches and scoring threads, strong and weak scaling of the decomposition
+  with barrier waiting measured, and GPU offload. Two further experiments check
+  that the parallel solver's plans are good (against the PyVRP solver) and that
+  modeling traffic, which multiplies the work, is worth the cost.
+  \item A discussion of where the parallel time goes, including barrier
+  waiting, hyper-threading, and memory bandwidth, and of which parallel
+  design paid off for this problem.
+\end{enumerate}
